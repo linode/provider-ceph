@@ -85,11 +85,6 @@ jobs:
       - name: Vendor Dependencies
         run: make vendor vendor.check
 
-      - name: Docker cache
-        uses: ScribeMD/docker-cache@0.5.0
-        with:
-          key: docker-\${{ runner.os }}-\${{ hashFiles('go.sum') }}}
-
       - name: Run chainsaw tests ${major}
         run: make chainsaw
         env:

@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 
+	xpv1 "github.com/crossplane/crossplane-runtime/v2/apis/common/v1"
 	"github.com/crossplane/crossplane-runtime/v2/pkg/errors"
 	"github.com/linode/provider-ceph/apis/provider-ceph/v1alpha1"
 	"github.com/linode/provider-ceph/internal/backendstore"
@@ -79,7 +80,9 @@ func (b *BucketValidator) validateCreateOrUpdate(ctx context.Context, bucket *v1
 		}
 	}
 
-	if !bucket.Spec.LifecycleConfigurationDisabled && bucket.Spec.ForProvider.LifecycleConfiguration != nil {
+	policies := bucket.GetManagementPolicies()
+	observeOnly := len(policies) == 1 && policies[0] == xpv1.ManagementActionObserve
+	if !observeOnly && !bucket.Spec.LifecycleConfigurationDisabled && bucket.Spec.ForProvider.LifecycleConfiguration != nil {
 		if err := b.validateLifecycleConfiguration(ctx, bucket); err != nil {
 			return errors.Wrap(err, errValidatingLifecycleConfig)
 		}

@@ -3,6 +3,7 @@ package bucket
 import (
 	"context"
 
+	"github.com/go-logr/logr"
 	"go.opentelemetry.io/otel"
 	"golang.org/x/sync/errgroup"
 
@@ -16,6 +17,132 @@ import (
 	"github.com/linode/provider-ceph/internal/otel/traces"
 	"github.com/linode/provider-ceph/internal/rgw"
 )
+
+func isObserveOnly(bucket *v1alpha1.Bucket) bool {
+	policies := bucket.GetManagementPolicies()
+	return len(policies) == 1 && policies[0] == xpv1.ManagementActionObserve
+}
+
+func setObservedSubresourceStatus(bucketName string, bucketBackends *bucketBackends, subResourceClient SubresourceClient, status ResourceStatus, backendNames []string) {
+	for _, backendName := range backendNames {
+		condition := xpv1.Available()
+		if status == NeedsUpdate || status == NeedsDeletion {
+			condition = xpv1.Unavailable().WithMessage("external subresource drift detected")
+		}
+
+		switch subResourceClient.(type) {
+		case *LifecycleConfigurationClient:
+			bucketBackends.setLifecycleConfigCondition(bucketName, backendName, &condition)
+		case *VersioningConfigurationClient:
+			bucketBackends.setVersioningConfigCondition(bucketName, backendName, &condition)
+		case *ObjectLockConfigurationClient:
+			bucketBackends.setObjectLockConfigCondition(bucketName, backendName, &condition)
+		case *ServerSideEncryptionConfigurationClient:
+			bucketBackends.setSSEConfigCondition(bucketName, backendName, &condition)
+		case *CORSConfigurationClient:
+			bucketBackends.setCORSConfigCondition(bucketName, backendName, &condition)
+		}
+	}
+}
+
+// observeOnly discovers the external bucket and its subresources without calling
+// any create, update, or delete operation.
+func (c *external) observeOnly(ctx context.Context, bucket *v1alpha1.Bucket, log logr.Logger) (managed.ExternalObservation, error) {
+	providerNames := getBucketProvidersFilterDisabledLabel(bucket, c.backendStore.GetAllBackendNames())
+	if len(providerNames) == 0 {
+		err := errors.New(errAllS3BackendsDisabled)
+		return managed.ExternalObservation{}, err
+	}
+
+	backendClients := c.backendStore.GetBackendS3Clients(providerNames)
+	bucketBackends := newBucketBackends()
+	resourceExists := false
+	existingProviderNames := make([]string, 0, len(providerNames))
+	var observeErr error
+
+	if c.operationTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.operationTimeout)
+		defer cancel()
+	}
+
+	for _, backendName := range providerNames {
+		backendClient, ok := backendClients[backendName]
+		if !ok {
+			err := errors.New("backend S3 client is unavailable")
+			bucketBackends.setBucketCondition(bucket.Name, backendName, xpv1.Unavailable().WithMessage(err.Error()))
+			if observeErr == nil {
+				observeErr = err
+			}
+			continue
+		}
+
+		exists, err := rgw.BucketExists(ctx, backendClient, bucket.Name)
+		if err != nil {
+			log.Info("Error observing bucket on backend", consts.KeyBucketName, bucket.Name, consts.KeyBackendName, backendName, "error", err.Error())
+			bucketBackends.setBucketCondition(bucket.Name, backendName, xpv1.Unavailable().WithMessage(err.Error()))
+			if observeErr == nil {
+				observeErr = err
+			}
+			continue
+		}
+		if exists {
+			resourceExists = true
+			existingProviderNames = append(existingProviderNames, backendName)
+			bucketBackends.setBucketCondition(bucket.Name, backendName, xpv1.Available())
+		} else {
+			bucketBackends.setBucketCondition(bucket.Name, backendName, xpv1.Unavailable().WithMessage("bucket does not exist"))
+		}
+	}
+
+	resourceUpToDate := resourceExists
+	if resourceExists {
+		for _, subResourceClient := range c.subresourceClients {
+			status, err := subResourceClient.Observe(ctx, bucket, existingProviderNames)
+			if err != nil {
+				if observeErr == nil {
+					observeErr = errors.Wrap(err, errObserveSubresource)
+				}
+				resourceUpToDate = false
+				continue
+			}
+			if status == NeedsUpdate || status == NeedsDeletion {
+				resourceUpToDate = false
+			}
+			setObservedSubresourceStatus(bucket.Name, bucketBackends, subResourceClient, status, existingProviderNames)
+		}
+	}
+
+	if c.kubeClient != nil {
+		err := c.updateBucketCR(ctx, bucket, func(bucketLatest *v1alpha1.Bucket) UpdateRequired {
+			preUpdateStatus := bucketLatest.Status.DeepCopy()
+			setBucketStatus(bucketLatest, bucketBackends, providerNames, c.minReplicas)
+			if bucketStatusConditionsEqual(*preUpdateStatus, bucketLatest.Status) {
+				return NoUpdateRequired
+			}
+			return NeedsStatusUpdate
+		})
+		if err != nil {
+			return managed.ExternalObservation{}, err
+		}
+	} else {
+		setBucketStatus(bucket, bucketBackends, providerNames, c.minReplicas)
+	}
+
+	if observeErr != nil {
+		return managed.ExternalObservation{
+			ResourceExists:    resourceExists,
+			ResourceUpToDate:  resourceUpToDate,
+			ConnectionDetails: managed.ConnectionDetails{},
+		}, observeErr
+	}
+
+	return managed.ExternalObservation{
+		ResourceExists:    resourceExists,
+		ResourceUpToDate:  resourceUpToDate,
+		ConnectionDetails: managed.ConnectionDetails{},
+	}, nil
+}
 
 //nolint:gocyclo,cyclop // Function requires numerous checks.
 func (c *external) Observe(ctx context.Context, mg resource.Managed) (managed.ExternalObservation, error) {
@@ -36,6 +163,10 @@ func (c *external) Observe(ctx context.Context, mg resource.Managed) (managed.Ex
 		traces.SetAndRecordError(span, err)
 
 		return managed.ExternalObservation{}, err
+	}
+
+	if isObserveOnly(bucket) {
+		return c.observeOnly(ctx, bucket, log)
 	}
 
 	if len(bucket.Status.AtProvider.Backends) == 0 {

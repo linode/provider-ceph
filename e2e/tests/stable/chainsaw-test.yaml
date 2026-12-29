@@ -114,6 +114,66 @@ spec:
           status:
             availableReplicas: 1
 
+  - name: Observe an existing bucket without managing it.
+    try:
+    - command:
+        args:
+        - bucket_create
+        - externally-created-observe-bucket
+        - local-dev-control-plane:32567
+        entrypoint: ../../../hack/expect_bucket.sh
+    - apply:
+        resource:
+          apiVersion: provider-ceph.ceph.crossplane.io/v1alpha1
+          kind: Bucket
+          metadata:
+            name: externally-created-observe-bucket
+          spec:
+            managementPolicies:
+            - Observe
+            providers:
+            - localstack-b
+            forProvider: {}
+    - assert:
+        resource:
+          apiVersion: provider-ceph.ceph.crossplane.io/v1alpha1
+          kind: Bucket
+          metadata:
+            name: externally-created-observe-bucket
+          status:
+            atProvider:
+              backends:
+                localstack-b:
+                  bucketCondition:
+                    reason: Available
+                    status: "True"
+                    type: Ready
+            conditions:
+            - reason: Available
+              status: "True"
+              type: Ready
+            - reason: ReconcileSuccess
+              status: "True"
+              type: Synced
+    - command:
+        args:
+        - delete
+        - bucket
+        - externally-created-observe-bucket
+        entrypoint: kubectl
+    - command:
+        args:
+        - bucket_exists
+        - externally-created-observe-bucket
+        - local-dev-control-plane:32567
+        entrypoint: ../../../hack/expect_bucket.sh
+    - command:
+        args:
+        - bucket_delete
+        - externally-created-observe-bucket
+        - local-dev-control-plane:32567
+        entrypoint: ../../../hack/expect_bucket.sh
+
   - name: Apply subresource-configs and auto-pause-bucket.
     try:
     - apply:

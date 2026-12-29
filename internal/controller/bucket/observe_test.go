@@ -474,6 +474,99 @@ func TestObserve(t *testing.T) {
 	}
 }
 
+func TestObserveOnlyDiscoversBucketState(t *testing.T) {
+	t.Parallel()
+
+	t.Run("existing bucket on one of two backends", func(t *testing.T) {
+		t.Parallel()
+
+		existing := &backendstorefakes.FakeS3Client{
+			HeadBucketStub: func(context.Context, *s3.HeadBucketInput, ...func(*s3.Options)) (*s3.HeadBucketOutput, error) {
+				return &s3.HeadBucketOutput{}, nil
+			},
+		}
+		missing := &backendstorefakes.FakeS3Client{
+			HeadBucketStub: func(context.Context, *s3.HeadBucketInput, ...func(*s3.Options)) (*s3.HeadBucketOutput, error) {
+				return nil, &s3types.NotFound{}
+			},
+		}
+		bs := backendstore.NewBackendStore()
+		bs.AddOrUpdateBackend(consts.S3Backend1, existing, nil, apisv1alpha1.HealthStatusHealthy)
+		bs.AddOrUpdateBackend(consts.S3Backend2, missing, nil, apisv1alpha1.HealthStatusHealthy)
+
+		bucket := &v1alpha1.Bucket{
+			ObjectMeta: metav1.ObjectMeta{Name: "observe-existing"},
+			Spec: v1alpha1.BucketSpec{
+				Providers: []string{consts.S3Backend1, consts.S3Backend2},
+				ResourceSpec: v1.ResourceSpec{
+					ManagementPolicies: v1.ManagementPolicies{v1.ManagementActionObserve},
+				},
+			},
+		}
+
+		e := external{backendStore: bs, minReplicas: 1, log: logr.Discard()}
+		got, err := e.Observe(context.Background(), bucket)
+		require.NoError(t, err)
+		assert.True(t, got.ResourceExists)
+		assert.True(t, got.ResourceUpToDate)
+		assert.True(t, bucket.Status.AtProvider.Backends[consts.S3Backend1].BucketCondition.Equal(v1.Available()))
+		assert.Equal(t, v1.Unavailable().Reason, bucket.Status.AtProvider.Backends[consts.S3Backend2].BucketCondition.Reason)
+		assert.True(t, bucket.Status.GetCondition(v1.TypeReady).Equal(v1.Available()))
+	})
+
+	t.Run("bucket missing on all backends", func(t *testing.T) {
+		t.Parallel()
+
+		fake := &backendstorefakes.FakeS3Client{
+			HeadBucketStub: func(context.Context, *s3.HeadBucketInput, ...func(*s3.Options)) (*s3.HeadBucketOutput, error) {
+				return nil, &s3types.NotFound{}
+			},
+		}
+		bs := backendstore.NewBackendStore()
+		bs.AddOrUpdateBackend(consts.S3Backend1, fake, nil, apisv1alpha1.HealthStatusHealthy)
+
+		bucket := &v1alpha1.Bucket{
+			ObjectMeta: metav1.ObjectMeta{Name: "observe-missing"},
+			Spec: v1alpha1.BucketSpec{
+				ResourceSpec: v1.ResourceSpec{ManagementPolicies: v1.ManagementPolicies{v1.ManagementActionObserve}},
+			},
+		}
+
+		e := external{backendStore: bs, minReplicas: 1, log: logr.Discard()}
+		got, err := e.Observe(context.Background(), bucket)
+		require.NoError(t, err)
+		assert.False(t, got.ResourceExists)
+		assert.False(t, got.ResourceUpToDate)
+		assert.True(t, bucket.Status.GetCondition(v1.TypeReady).Equal(v1.Unavailable()))
+	})
+
+	t.Run("backend error is returned", func(t *testing.T) {
+		t.Parallel()
+
+		fake := &backendstorefakes.FakeS3Client{
+			HeadBucketStub: func(context.Context, *s3.HeadBucketInput, ...func(*s3.Options)) (*s3.HeadBucketOutput, error) {
+				return nil, errors.New("backend unavailable")
+			},
+		}
+		bs := backendstore.NewBackendStore()
+		bs.AddOrUpdateBackend(consts.S3Backend1, fake, nil, apisv1alpha1.HealthStatusHealthy)
+
+		bucket := &v1alpha1.Bucket{
+			ObjectMeta: metav1.ObjectMeta{Name: "observe-error"},
+			Spec: v1alpha1.BucketSpec{
+				ResourceSpec: v1.ResourceSpec{ManagementPolicies: v1.ManagementPolicies{v1.ManagementActionObserve}},
+			},
+		}
+
+		e := external{backendStore: bs, minReplicas: 1, log: logr.Discard()}
+		got, err := e.Observe(context.Background(), bucket)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "backend unavailable")
+		assert.False(t, got.ResourceExists)
+		assert.True(t, bucket.Status.GetCondition(v1.TypeReady).Equal(v1.Unavailable()))
+	})
+}
+
 // TestObserveDisabledBucketNoBackendsDoesNotTriggerCreate proves the fix for an etcd write loop.
 //
 // Root cause: a disabled bucket with empty backends caused Observe to return ResourceExists:false,

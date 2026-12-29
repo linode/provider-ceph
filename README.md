@@ -31,6 +31,7 @@ spec:
 EOF
 ```
 See [WEBHOOKS.md](docs/WEBHOOKS.md) for instructions on how to enable webhooks.
+See [OBSERVE_MANAGEMENT_POLICY.md](docs/OBSERVE_MANAGEMENT_POLICY.md) for observing existing buckets without creating or changing them.
 
 ### Customizing provider deployment
 

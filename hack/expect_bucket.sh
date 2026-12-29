@@ -44,10 +44,24 @@ bucket_does_not_exist() {
     fi
 }
 
+bucket_create() {
+    aws --endpoint-url=http://$address s3api create-bucket \
+        --bucket $bucketname \
+            >/dev/null 2>&1
+}
+
+bucket_delete() {
+    aws --endpoint-url=http://$address s3api delete-bucket \
+        --bucket $bucketname \
+            >/dev/null 2>&1
+}
+
 case "$1" in
   "") ;;
   bucket_exists) "$@"; exit;;
   bucket_does_not_exist) "$@"; exit;;
+  bucket_create) "$@"; exit;;
+  bucket_delete) "$@"; exit;;
 
   *) echo "Unknown function: $1()"; exit 2;;
 esac
